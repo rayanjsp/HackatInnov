@@ -1,0 +1,525 @@
+= HackInnov – Corrigé complet
+:toc: left
+:toc-title: Table des matières
+:toclevels: 3
+:icons: font
+:source-highlighter: highlight.js
+:sectnums:
+
+== Mission A
+
+=== A.1 – Modèle relationnel
+
+[source]
+----
+HACKATHON (id, dateHeureDebut, dateHeureFin, lieu, ville, theme, affiche,
+           objectifs, nbPlaces, dateLimiteInscription)
+  PK : id
+
+MEMBRE (id, nom, prenom, mel, telephone, dateNaissance, lienPortfolio)
+  PK : id
+
+JURY (idMembre#, idHackathon#)
+  PK : (idMembre, idHackathon)
+  FK : idMembre     → MEMBRE.id
+  FK : idHackathon  → HACKATHON.id
+
+EQUIPE (idProjet#, numEquipe, nomEquipe, lienPrototype, idChefProjet#)
+  PK : (idProjet, numEquipe)
+  FK : idChefProjet → MEMBRE.id
+
+INSCRIPTION (idHackathon#, idMembre#, dateSaisie, competences, numInscription,
+             idProjet#, numEquipe#)
+  PK : (idHackathon, idMembre)
+  FK : idHackathon          → HACKATHON.id
+  FK : idMembre             → MEMBRE.id
+  FK : (idProjet, numEquipe) → EQUIPE.(idProjet, numEquipe)
+
+VOTE (idMembreJury#, idHackathon#, idProjet#, numEquipe#, note)
+  PK : (idMembreJury, idHackathon, idProjet, numEquipe)
+  FK : (idMembreJury, idHackathon) → JURY.(idMembre, idHackathon)
+  FK : (idProjet, numEquipe)       → EQUIPE.(idProjet, numEquipe)
+----
+
+=== A.2 – Table PLANNING
+
+==== A.2.1 – Contrainte d'unicité
+
+La clé primaire de `PLANNING` est `(idHackathon, dateHeureDebut)` : une combinaison hackathon + heure ne peut apparaître qu'une seule fois dans la table. Il est donc impossible d'ajouter deux phases au même moment pour le même hackathon.
+
+==== A.2.2 – Création de la table
+
+[source,sql]
+----
+CREATE TABLE PLANNING (
+    idHackathon     INT      NOT NULL,
+    dateHeureDebut  DATETIME NOT NULL,
+    idPhase         INT      NOT NULL,
+    duree           INT      NOT NULL,
+
+    PRIMARY KEY (idHackathon, dateHeureDebut),
+
+    FOREIGN KEY (idHackathon) REFERENCES HACKATHON(id),
+    FOREIGN KEY (idPhase)     REFERENCES PHASE(id)
+);
+----
+
+=== A.3 – Planning par participant
+
+==== A.3.1 – Justification de la clé
+
+La date et heure de début est pertinente car deux activités ne peuvent pas commencer en même temps pour un même participant (il ne peut être qu'à un seul endroit à la fois). Elle garantit donc l'unicité de chaque entrée du dictionnaire, sans risque d'écrasement de données.
+
+==== A.3.2 – Méthode PHP
+
+[source,php]
+----
+public function planningParParticipant($unMelPart) {
+    $dicoEvtPart = array(); // on crée le dictionnaire vide
+
+    // Ajout de toutes les PHASES du planning
+    foreach ($this->lesPhases as $unePhase) {
+        $dicoEvtPart[$unePhase->getDateHeureDebut()] = $unePhase->getLibelle();
+    }
+
+    // Ajout des INITIATIONS où le membre est inscrit
+    foreach ($this->lesEvenements as $evt) {
+        if ($evt instanceof Initiation) {
+            foreach ($evt->getLesMembresParticipants() as $unMembre) {
+                if ($unMembre->getMel() == $unMelPart) {
+                    $dicoEvtPart[$evt->getDateHeure()] = $evt->getLibelle();
+                }
+            }
+        }
+    }
+
+    return $dicoEvtPart;
+}
+----
+
+=== A.4 – Triggers
+
+==== Trigger tg_check_capacite
+
+[source,sql]
+----
+DELIMITER //
+CREATE TRIGGER tg_check_capacite
+BEFORE INSERT ON INSCRIPTION
+FOR EACH ROW
+BEGIN
+    DECLARE nbInscrits INT;
+    DECLARE maxPlaces  INT;
+
+    -- Nombre d'inscrits actuels pour ce hackathon
+    SELECT COUNT(*) INTO nbInscrits
+    FROM INSCRIPTION
+    WHERE idHackathon = NEW.idHackathon;
+
+    -- Nombre maximum de places
+    SELECT nbPlaces INTO maxPlaces
+    FROM HACKATHON
+    WHERE id = NEW.idHackathon;
+
+    -- Blocage si complet
+    IF nbInscrits >= maxPlaces THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Nombre maximum de participants atteint';
+    END IF;
+END //
+DELIMITER ;
+----
+
+==== Table de log LOG_VOTES
+
+[source,sql]
+----
+CREATE TABLE LOG_VOTES (
+    id           INT AUTO_INCREMENT PRIMARY KEY,
+    idMembreJury INT,
+    idHackathon  INT,
+    idProjet     INT,
+    numEquipe    INT,
+    ancienneNote INT,
+    action       VARCHAR(10),   -- 'UPDATE' ou 'DELETE'
+    dateAction   DATETIME DEFAULT NOW()
+);
+----
+
+==== Triggers d'audit sur VOTE
+
+[source,sql]
+----
+DELIMITER //
+
+-- Sur modification
+CREATE TRIGGER tg_audit_vote_update
+BEFORE UPDATE ON VOTE
+FOR EACH ROW
+BEGIN
+    INSERT INTO LOG_VOTES (idMembreJury, idHackathon, idProjet, numEquipe, ancienneNote, action)
+    VALUES (OLD.idMembreJury, OLD.idHackathon, OLD.idProjet, OLD.numEquipe, OLD.note, 'UPDATE');
+END //
+
+-- Sur suppression
+CREATE TRIGGER tg_audit_vote_delete
+BEFORE DELETE ON VOTE
+FOR EACH ROW
+BEGIN
+    INSERT INTO LOG_VOTES (idMembreJury, idHackathon, idProjet, numEquipe, ancienneNote, action)
+    VALUES (OLD.idMembreJury, OLD.idHackathon, OLD.idProjet, OLD.numEquipe, OLD.note, 'DELETE');
+END //
+
+DELIMITER ;
+----
+
+== Mission B
+
+=== B.1 – Classe Initiation (PHP)
+
+==== A – ajouterMateriel
+
+[source,php]
+----
+public function ajouterMateriel($libelle, $quantite) {
+    if ($quantite > 0) {
+        $this->lesMateriels[$libelle] = $quantite;
+    }
+}
+----
+
+==== B – Constructeur
+
+[source,php]
+----
+public function __construct($libelle, $dateHeure, $duree, $salle, $lAnimateur,
+                            $typePublic, $nbPlaces) {
+    parent::__construct($libelle, $dateHeure, $duree, $salle, $lAnimateur, $typePublic);
+    $this->nbPlaces               = $nbPlaces;
+    $this->lesMembresParticipants = array();
+    $this->lesMateriels           = array();
+}
+----
+
+==== C – ajouterParticipant
+
+[source,php]
+----
+public function ajouterParticipant($unMembre) {
+    if (count($this->lesMembresParticipants) >= $this->nbPlaces) {
+        return false; // complet !
+    }
+    array_push($this->lesMembresParticipants, $unMembre);
+    return true;
+}
+----
+
+==== D – lesParticipantsToJson
+
+[source,php]
+----
+public function lesParticipantsToJson() {
+    $chaineJson = '"participants" : [';
+    foreach ($this->lesMembresParticipants as $unMembre) {
+        $chaineJson .= $unMembre->toJson() . ',';
+    }
+    $chaineJson = rtrim($chaineJson, ',');
+    return $chaineJson . ']';
+}
+----
+
+==== E – toJson
+
+[source,php]
+----
+public function toJson() {
+    $chaineJson  = parent::toJson();
+    $chaineJson .= ', "nbPlaces" : ' . $this->nbPlaces;
+
+    // Matériels
+    $chaineJson .= ', "materiels" : [';
+    foreach ($this->lesMateriels as $libelle => $quantite) {
+        $chaineJson .= '{"libelle" : "' . $libelle . '", "quantite" : ' . $quantite . '},';
+    }
+    $chaineJson = rtrim($chaineJson, ',') . ']';
+
+    // Participants (uniquement si liste non vide)
+    if (count($this->lesMembresParticipants) > 0) {
+        $chaineJson .= ', ' . $this->lesParticipantsToJson();
+    }
+
+    return $chaineJson . ' }';
+}
+----
+
+=== B.2 – Structure du dictionnaire planningParParticipant
+
+Le dictionnaire `planningParParticipant` est un tableau associatif PHP structuré ainsi :
+
+[cols="1,1", options="header"]
+|===
+| Clé | Valeur
+| `dateHeure` (string) | Objet `Evenement` / `Initiation`
+|===
+
+=== B.3 – Sérialisation JSON
+
+==== B.3.1 – lesParticipantsToJson (version mobile)
+
+[source,php]
+----
+public function lesParticipantsToJson() {
+    $chaineJson = '"participants" : [';
+    foreach ($this->lesMembresParticipants as $unMembre) {
+        $chaineJson .= '{"prenom" : "' . $unMembre->getPrenom() . '"},';
+    }
+    $chaineJson = rtrim($chaineJson, ',');
+    return $chaineJson . ']';
+}
+----
+
+==== B.3.2 – Problème avec les guillemets
+
+Le JSON généré sera invalide car les guillemets du mot `"Blockchain"` ne seront pas échappés, ce qui cassera la structure JSON et provoquera une erreur de parsing côté application mobile.
+
+==== B.3.3 – Solution
+
+Utiliser la fonction native `json_encode()`.
+
+== Mission C
+
+=== C.1 – Affichage du nombre de résultats
+
+Afficher le nombre de hackathons retournés par la recherche.
+
+=== C.2 – Composant Vue.js + API PHP
+
+==== Template Vue.js
+
+[source,html]
+----
+<template>
+  <div>
+    <div class="row" id="filtre">
+      <div class="col">
+        <input type="text" name="critere"
+               placeholder="Votre critère de recherche…"
+               v-model="recherche">
+      </div>
+      <div class="col">
+        <input type="button" v-on:click="rechercher()">
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="col text-center bigTitle">
+        {{ lesHackathons.length }}
+      </div>
+    </div>
+
+    <div v-if="lesHackathons.length > 0">
+      <table>
+        <tr>
+          <th>Date</th>
+          <th>Ville</th>
+          <th>Thème</th>
+        </tr>
+        <tr v-for="hackathon in lesHackathons" :key="hackathon.id">
+          <td>{{ hackathon.dateDebut }}</td>
+          <td>{{ hackathon.ville }}</td>
+          <td>{{ hackathon.theme }}</td>
+        </tr>
+      </table>
+    </div>
+    <div v-else>
+      Aucun résultat.
+    </div>
+  </div>
+</template>
+----
+
+==== API – api-rechercher.php
+
+[source,php]
+----
+<?php
+include("util/bdd.php");
+header("Content-Type: application/json");
+$pdo = connexionBdd();
+
+$critere = filter_input(INPUT_POST, 'critere', FILTER_SANITIZE_STRING);
+
+$sql = 'SELECT DATE_FORMAT(dateHeureDebut, "%d/%m/%Y") AS dateDebut, ville, theme
+        FROM HACKATHON
+        WHERE ville LIKE :critere OR theme LIKE :critere
+        ORDER BY dateHeureDebut, ville';
+
+$stmt = $pdo->prepare($sql);
+$stmt->bindValue(':critere', "%$critere%", PDO::PARAM_STR);
+$stmt->execute();
+
+$rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+echo json_encode($rows);
+?>
+----
+
+=== C.3 – Requête avec LEFT JOIN
+
+==== A – Justification du LEFT JOIN
+
+Retourner tous les événements même s'ils n'ont pas de correspondance dans `INITIATION` ou `CONFERENCE`. Sans `LEFT JOIN`, les événements qui ne sont ni conf ni initiation seraient exclus des résultats.
+
+==== B – Requête SQL
+
+[source,sql]
+----
+SELECT libelle, nbplaces, theme,
+       dateHeure,
+       salle,
+       m.nom,
+       m.prenom
+FROM EVENEMENT E
+LEFT OUTER JOIN INITIATION I  ON E.id = I.idEvenementInit
+LEFT OUTER JOIN CONFERENCE C  ON E.id = C.idEvenementConf
+LEFT OUTER JOIN MEMBRE     m  ON E.idAnimateur = m.id
+ORDER BY dateHeure;
+----
+
+=== C.4 – Vue VUE_INSCRITS_INITIATION
+
+[source,sql]
+----
+CREATE VIEW VUE_INSCRITS_INITIATION AS
+SELECT I.idEvenementInit, COUNT(S.idMembre) AS nbInscrits
+FROM INITIATION I
+LEFT OUTER JOIN INSCRIRE S ON I.idEvenementInit = S.idEvenementInit
+GROUP BY I.idEvenementInit;
+----
+
+=== C.5 – Sécurité (injection SQL)
+
+==== C.5.1 – Faille identifiée
+
+*Faille :* injection SQL
+
+[source,php]
+----
+$critere = $_GET['recherche'];                           // pas de filtrage
+$sql = "... WHERE ville = '" . $critere . "'";           // concaténation directe
+----
+
+* *Confidentialité :* l'attaquant peut lire toute la base de données.
+* *Intégrité :* l'attaquant peut modifier ou supprimer des données.
+
+==== C.5.2 – Code corrigé
+
+[source,php]
+----
+<?php
+include("util/bdd.php");
+header("Content-Type: application/json");
+$pdo = connexionBdd();
+
+$critere = filter_input(INPUT_GET, 'recherche', FILTER_SANITIZE_STRING);
+
+$sql = 'SELECT id, DATE_FORMAT(dateHeureDebut, "%d/%m/%Y") AS dateDebut, ville, theme
+        FROM HACKATHON
+        WHERE ville = :critere OR theme = :critere';
+
+$stmt = $pdo->prepare($sql);
+$stmt->bindValue(':critere', $critere, PDO::PARAM_STR);
+$stmt->execute();
+
+$rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+echo json_encode($rows);
+?>
+----
+
+== Mission D – Sécurité & Architecture
+
+=== D.1 – Risques liés aux votes
+
+Un membre du jury pourrait voter plusieurs fois pour la même équipe, ou modifier/supprimer le vote d'un autre membre du jury → corruption, favoritisme, etc.
+
+=== D.2 – BDD hors DMZ
+
+Placer la base de données hors de la DMZ assure une double protection : un attaquant doit franchir à la fois le réseau public et la DMZ avant d'atteindre les données.
+
+=== D.3 – Points de vigilance
+
+[cols="1,2", options="header"]
+|===
+| Point de vigilance | Élément concerné
+| Utiliser HTTPS | Serveur Web Apache (DMZ)
+| Requêtes préparées | API PHP (DMZ)
+| Injection SQL | API PHP (DMZ)
+| Wi-Fi sécurisé | Smartphone (zone publique)
+| Droits d'accès | Serveur MySQL (zone privée)
+| Mise à jour des bibliothèques | Serveur Web + API PHP (DMZ)
+|===
+
+== Mission 5
+
+=== 5.5 – Injection SQL constatée
+
+Le résultat retourné est dupliqué :
+
+[source,json]
+----
+[
+  { "id": 1, "dateHeureDebut": "2026-06-11 17:00:00", "ville": "Paris", "theme": "IA & Santé" },
+  { "id": 2, "dateHeureDebut": "2026-06-11 17:00:00", "ville": "Paris", "theme": "IA & Santé" }
+]
+----
+
+Requête injectée :
+
+[source,sql]
+----
+SELECT id, dateHeureDebut, ville, theme
+FROM HACKATHON
+WHERE ville = 'Paris' OR 1=1 -- ' OR theme = 'Paris' OR 1=1 -- '
+----
+
+Explication :
+
+* `'` (apostrophe) ferme prématurément la chaîne `ville = 'Paris'`
+* `OR 1=1` est toujours vrai → retourne *toutes* les lignes
+* `--` commente tout le reste du SQL → le filtre est ignoré
+
+== Questions HackInnov – Synthèse
+
+[cols="1,3", options="header"]
+|===
+| Notion | Explication
+
+| LEFT JOIN
+| Sans `LEFT JOIN`, un événement sans initiation ni conférence associée serait exclu. Le `LEFT JOIN` conserve tous les événements même sans correspondance dans les tables filles.
+
+| Date/heure comme clé du dico
+| Un participant ne peut pas être à 2 endroits en même temps → la date/heure est forcément unique dans son planning → pas d'écrasement de données.
+
+| tg_check_capacite
+| Avant chaque `INSERT` dans `INSCRIPTION`, le trigger compte les inscrits actuels et compare au `nbPlaces` du hackathon. Si c'est plein → `SIGNAL` erreur → l'insertion est bloquée automatiquement.
+
+| Violation RGPD
+| `mel` et `telephone` sont des données personnelles. Les exposer sur une app publique sans authentification viole le principe de minimisation des données du RGPD.
+
+| Guillemets dans JSON manuel
+| `"L'avenir de la "Blockchain""` → les guillemets internes cassent la structure JSON → parsing impossible côté app mobile.
+
+| json_encode vs concaténation
+| `json_encode()` échappe automatiquement tous les caractères spéciaux (`"`, `'`, accents…) → JSON toujours valide. La concaténation manuelle peut tout casser si la donnée contient un caractère inattendu.
+
+| Transactions SQL
+| Si l'`INSERT` dans `EVENEMENT` réussit mais celui dans `CONFERENCE`/`INITIATION` échoue → sans transaction, les données sont corrompues. Avec transaction → si une étape échoue → `ROLLBACK` → tout est annulé proprement.
+
+| Requêtes préparées PDO
+| Le SQL et les données sont envoyés séparément au serveur MySQL. Les données ne sont jamais interprétées comme du SQL → même si l'utilisateur injecte `' OR 1=1 --`, c'est traité comme une simple chaîne de texte.
+
+| BDD hors DMZ
+| Si le serveur web est compromis, l'attaquant se retrouve en DMZ mais ne peut pas atteindre la BDD protégée par un 2ème pare-feu. Double barrière = données protégées même en cas de compromission du serveur web.
+
+| TDD
+| On écrit les tests d'abord, on code ensuite. Les tests échouent → on corrige le code → les tests passent ✅. Les tests PHPUnit définissaient le comportement attendu de la classe `Initiation` → le code a été corrigé pour les faire passer.
+|===
